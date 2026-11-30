@@ -1,0 +1,9 @@
+.DS_Store
+.build/
+.swiftpm/
+.dmg-stage/
+dist/
+*.dmg
+*.xcuserdata/
+*.xcworkspace/
+DerivedData/
