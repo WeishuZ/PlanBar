@@ -96,6 +96,8 @@ public struct StudySession: Codable, Identifiable, Equatable, Sendable {
     public var planId: String
     public var milestoneId: String?
     public var milestoneTitle: String
+    public var subtaskId: String?
+    public var subtaskTitle: String?
     public var tag: String?
     public var minutes: Int
 
@@ -106,6 +108,8 @@ public struct StudySession: Codable, Identifiable, Equatable, Sendable {
         planId: String,
         milestoneId: String?,
         milestoneTitle: String,
+        subtaskId: String? = nil,
+        subtaskTitle: String? = nil,
         tag: String?,
         minutes: Int
     ) {
@@ -115,6 +119,8 @@ public struct StudySession: Codable, Identifiable, Equatable, Sendable {
         self.planId = planId
         self.milestoneId = milestoneId
         self.milestoneTitle = milestoneTitle
+        self.subtaskId = subtaskId
+        self.subtaskTitle = subtaskTitle
         self.tag = tag
         self.minutes = minutes
     }
@@ -123,11 +129,16 @@ public struct StudySession: Codable, Identifiable, Equatable, Sendable {
 public struct LocalProgress: Codable, Equatable, Sendable {
     public var activePlanId: String = ""
     public var focusMinutes: Int = 25
+    public var gentleChimeEnabled: Bool = true
+    public var ambientScene: String = "autumn" // "autumn" | "forest" | "rain" | "ocean" | "video" | "minimal"
+    public var customVideoPath: String? = nil
     public var completedByPlan: [String: [String]] = [:]
     public var completedSubtasksByPlan: [String: [String]] = [:]
     public var customSubtasksByPlan: [String: [String: [SubtaskItem]]] = [:]
     public var notesByPlan: [String: [String: String]] = [:]
     public var selectedMilestoneByPlan: [String: String] = [:]
+    public var selectedSubtaskByPlan: [String: String] = [:]
+    public var todayQueueByPlan: [String: [String]] = [:]
     public var sessions: [StudySession] = []
 
     public init() {}
@@ -136,11 +147,16 @@ public struct LocalProgress: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         activePlanId = try c.decodeIfPresent(String.self, forKey: .activePlanId) ?? ""
         focusMinutes = max(5, min(120, try c.decodeIfPresent(Int.self, forKey: .focusMinutes) ?? 25))
+        gentleChimeEnabled = try c.decodeIfPresent(Bool.self, forKey: .gentleChimeEnabled) ?? true
+        ambientScene = try c.decodeIfPresent(String.self, forKey: .ambientScene) ?? "autumn"
+        customVideoPath = try c.decodeIfPresent(String.self, forKey: .customVideoPath)
         completedByPlan = try c.decodeIfPresent([String: [String]].self, forKey: .completedByPlan) ?? [:]
         completedSubtasksByPlan = try c.decodeIfPresent([String: [String]].self, forKey: .completedSubtasksByPlan) ?? [:]
         customSubtasksByPlan = try c.decodeIfPresent([String: [String: [SubtaskItem]]].self, forKey: .customSubtasksByPlan) ?? [:]
         notesByPlan = try c.decodeIfPresent([String: [String: String]].self, forKey: .notesByPlan) ?? [:]
         selectedMilestoneByPlan = try c.decodeIfPresent([String: String].self, forKey: .selectedMilestoneByPlan) ?? [:]
+        selectedSubtaskByPlan = try c.decodeIfPresent([String: String].self, forKey: .selectedSubtaskByPlan) ?? [:]
+        todayQueueByPlan = try c.decodeIfPresent([String: [String]].self, forKey: .todayQueueByPlan) ?? [:]
         sessions = try c.decodeIfPresent([StudySession].self, forKey: .sessions) ?? []
     }
 }
@@ -260,10 +276,11 @@ public enum PlanBarIPC {
     public static let dataChangedNotification = Notification.Name("app.planbar.dataDidChange")
     public static let focusCommandNotification = Notification.Name("app.planbar.focusCommand")
 
-    public static func notifyDataChanged(planId: String? = nil, milestoneId: String? = nil) {
+    public static func notifyDataChanged(planId: String? = nil, milestoneId: String? = nil, summary: String? = nil) {
         var info: [String: String] = [:]
         if let planId { info["planId"] = planId }
         if let milestoneId { info["milestoneId"] = milestoneId }
+        if let summary { info["summary"] = summary }
         DistributedNotificationCenter.default().postNotificationName(
             dataChangedNotification,
             object: nil,
@@ -272,10 +289,16 @@ public enum PlanBarIPC {
         )
     }
 
-    public static func sendFocusCommand(action: String, planId: String? = nil, milestoneId: String? = nil) {
+    public static func sendFocusCommand(
+        action: String,
+        planId: String? = nil,
+        milestoneId: String? = nil,
+        subtaskId: String? = nil
+    ) {
         var info: [String: String] = ["action": action]
         if let planId { info["planId"] = planId }
         if let milestoneId { info["milestoneId"] = milestoneId }
+        if let subtaskId { info["subtaskId"] = subtaskId }
         DistributedNotificationCenter.default().postNotificationName(
             focusCommandNotification,
             object: nil,
@@ -309,22 +332,29 @@ public final class LocalPlanStore: @unchecked Sendable {
         }
 
         let decoder = JSONDecoder()
-        var loaded: [StudyPlan] = []
-        for url in urls {
-            let ext = url.pathExtension.lowercased()
-            if ext == "json",
-               let data = try? Data(contentsOf: url),
+        var byId: [String: StudyPlan] = [:]
+
+        // Load JSON first (canonical persisted format)
+        for url in urls where url.pathExtension.lowercased() == "json" {
+            if let data = try? Data(contentsOf: url),
                let plan = try? decoder.decode(StudyPlan.self, from: data),
-               !plan.milestones.isEmpty {
-                loaded.append(plan)
-            } else if (ext == "md" || ext == "markdown" || ext == "txt"),
-                      let text = try? String(contentsOf: url, encoding: .utf8),
-                      let plan = try? parseMarkdownPlan(text, fallbackName: url.deletingPathExtension().lastPathComponent) {
-                loaded.append(plan)
+               !plan.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                byId[plan.id] = plan
             }
         }
 
-        return loaded.sorted { a, b in
+        // Load Markdown/Text plans only if not already superseded by a JSON plan with the same ID
+        for url in urls {
+            let ext = url.pathExtension.lowercased()
+            guard ext == "md" || ext == "markdown" || ext == "txt" else { continue }
+            if let text = try? String(contentsOf: url, encoding: .utf8),
+               let plan = try? parseMarkdownPlan(text, fallbackName: url.deletingPathExtension().lastPathComponent),
+               byId[plan.id] == nil {
+                byId[plan.id] = plan
+            }
+        }
+
+        return byId.values.sorted { a, b in
             a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
         }
     }
@@ -342,10 +372,202 @@ public final class LocalPlanStore: @unchecked Sendable {
     }
 
     public func deletePlan(id: String) throws {
-        let dest = plansDir.appendingPathComponent("\(id).json")
-        if FileManager.default.fileExists(atPath: dest.path) {
-            try FileManager.default.removeItem(at: dest)
+        let fm = FileManager.default
+        let jsonDest = plansDir.appendingPathComponent("\(id).json")
+        if fm.fileExists(atPath: jsonDest.path) {
+            try fm.removeItem(at: jsonDest)
         }
+        // Also remove any raw markdown file whose parsed plan ID matches
+        if let urls = try? fm.contentsOfDirectory(at: plansDir, includingPropertiesForKeys: nil) {
+            for url in urls {
+                let ext = url.pathExtension.lowercased()
+                guard ext == "md" || ext == "markdown" || ext == "txt" else { continue }
+                if let text = try? String(contentsOf: url, encoding: .utf8),
+                   let parsed = try? parseMarkdownPlan(text, fallbackName: url.deletingPathExtension().lastPathComponent),
+                   parsed.id == id {
+                    try? fm.removeItem(at: url)
+                }
+            }
+        }
+    }
+
+    // MARK: - Fine-Grained Atomic Plan Mutations (Shared by GUI & MCP)
+
+    public func addMilestone(planId: String, milestone: MilestoneItem, insertAt: Int? = nil) throws -> StudyPlan {
+        guard var plan = loadPlan(id: planId) else {
+            throw planError("Plan '\(planId)' not found")
+        }
+        let mId = milestone.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !mId.isEmpty else { throw planError("Milestone id must be non-empty") }
+        guard !milestone.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw planError("Milestone title must be non-empty")
+        }
+        guard !plan.milestones.contains(where: { $0.id == mId }) else {
+            throw planError("Duplicate milestone id '\(mId)' in plan '\(planId)'")
+        }
+        if let idx = insertAt, idx >= 0 && idx <= plan.milestones.count {
+            plan.milestones.insert(milestone, at: idx)
+        } else {
+            plan.milestones.append(milestone)
+        }
+        try savePlan(plan)
+        return plan
+    }
+
+    public func updateMilestone(
+        planId: String,
+        milestoneId: String,
+        title: String? = nil,
+        phase: String? = nil,
+        tag: String? = nil,
+        subtitle: String? = nil,
+        summary: String? = nil
+    ) throws -> StudyPlan {
+        guard var plan = loadPlan(id: planId) else {
+            throw planError("Plan '\(planId)' not found")
+        }
+        guard let idx = plan.milestones.firstIndex(where: { $0.id == milestoneId }) else {
+            throw planError("Milestone '\(milestoneId)' not found in plan '\(planId)'")
+        }
+        if let title {
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { throw planError("Milestone title cannot be empty") }
+            plan.milestones[idx].title = trimmed
+        }
+        if let phase { plan.milestones[idx].phase = phase.isEmpty ? nil : phase }
+        if let tag { plan.milestones[idx].tag = tag.isEmpty ? nil : tag }
+        if let subtitle { plan.milestones[idx].subtitle = subtitle.isEmpty ? nil : subtitle }
+        if let summary { plan.milestones[idx].summary = summary.isEmpty ? nil : summary }
+        try savePlan(plan)
+        return plan
+    }
+
+    public func deleteMilestone(planId: String, milestoneId: String) throws -> StudyPlan {
+        guard var plan = loadPlan(id: planId) else {
+            throw planError("Plan '\(planId)' not found")
+        }
+        guard let idx = plan.milestones.firstIndex(where: { $0.id == milestoneId }) else {
+            throw planError("Milestone '\(milestoneId)' not found in plan '\(planId)'")
+        }
+        let removedSubtaskIds = Set(plan.milestones[idx].resolvedSubtasks.map(\.id))
+        plan.milestones.remove(at: idx)
+        try savePlan(plan)
+
+        // Clean orphaned progress entries cleanly
+        var prog = loadProgress()
+        prog.completedByPlan[planId]?.removeAll { $0 == milestoneId }
+        prog.todayQueueByPlan[planId]?.removeAll { $0 == milestoneId }
+        prog.notesByPlan[planId]?.removeValue(forKey: milestoneId)
+        if let customRemoved = prog.customSubtasksByPlan[planId]?.removeValue(forKey: milestoneId) {
+            let customIds = Set(customRemoved.map(\.id))
+            prog.completedSubtasksByPlan[planId]?.removeAll { customIds.contains($0) }
+        }
+        if !removedSubtaskIds.isEmpty {
+            prog.completedSubtasksByPlan[planId]?.removeAll { removedSubtaskIds.contains($0) }
+        }
+        if prog.selectedMilestoneByPlan[planId] == milestoneId {
+            prog.selectedMilestoneByPlan.removeValue(forKey: planId)
+            prog.selectedSubtaskByPlan.removeValue(forKey: planId)
+        }
+        saveProgress(prog)
+        return plan
+    }
+
+    public func updateSubtask(
+        planId: String,
+        milestoneId: String,
+        subtaskId: String,
+        title: String? = nil,
+        minutes: Int? = nil
+    ) throws -> StudyPlan {
+        guard var plan = loadPlan(id: planId) else {
+            throw planError("Plan '\(planId)' not found")
+        }
+        guard let mIdx = plan.milestones.firstIndex(where: { $0.id == milestoneId }) else {
+            throw planError("Milestone '\(milestoneId)' not found in plan '\(planId)'")
+        }
+
+        // Check plan-defined subtasks first
+        var subs = plan.milestones[mIdx].subtasks ?? []
+        if let sIdx = subs.firstIndex(where: { $0.id == subtaskId }) {
+            if let title {
+                let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { throw planError("Subtask title cannot be empty") }
+                subs[sIdx].title = trimmed
+            }
+            if let minutes {
+                guard (1...600).contains(minutes) else { throw planError("minutes must be in 1...600") }
+                subs[sIdx].minutes = minutes
+            }
+            plan.milestones[mIdx].subtasks = subs
+            try savePlan(plan)
+            return plan
+        }
+
+        // Fallback to user custom subtasks in progress.json
+        var prog = loadProgress()
+        if var planMap = prog.customSubtasksByPlan[planId],
+           var customList = planMap[milestoneId],
+           let cIdx = customList.firstIndex(where: { $0.id == subtaskId }) {
+            if let title {
+                let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { throw planError("Subtask title cannot be empty") }
+                customList[cIdx].title = trimmed
+            }
+            if let minutes {
+                guard (1...600).contains(minutes) else { throw planError("minutes must be in 1...600") }
+                customList[cIdx].minutes = minutes
+            }
+            planMap[milestoneId] = customList
+            prog.customSubtasksByPlan[planId] = planMap
+            saveProgress(prog)
+            return plan
+        }
+
+        throw planError("Subtask '\(subtaskId)' not found in milestone '\(milestoneId)'")
+    }
+
+    public func deleteSubtask(planId: String, milestoneId: String, subtaskId: String) throws -> StudyPlan {
+        guard var plan = loadPlan(id: planId) else {
+            throw planError("Plan '\(planId)' not found")
+        }
+        guard let mIdx = plan.milestones.firstIndex(where: { $0.id == milestoneId }) else {
+            throw planError("Milestone '\(milestoneId)' not found in plan '\(planId)'")
+        }
+
+        var found = false
+        if var subs = plan.milestones[mIdx].subtasks,
+           let sIdx = subs.firstIndex(where: { $0.id == subtaskId }) {
+            subs.remove(at: sIdx)
+            plan.milestones[mIdx].subtasks = subs
+            try savePlan(plan)
+            found = true
+        }
+
+        var prog = loadProgress()
+        if var planMap = prog.customSubtasksByPlan[planId],
+           var customList = planMap[milestoneId],
+           let cIdx = customList.firstIndex(where: { $0.id == subtaskId }) {
+            customList.remove(at: cIdx)
+            planMap[milestoneId] = customList
+            prog.customSubtasksByPlan[planId] = planMap
+            found = true
+        }
+
+        guard found else {
+            throw planError("Subtask '\(subtaskId)' not found in milestone '\(milestoneId)'")
+        }
+
+        prog.completedSubtasksByPlan[planId]?.removeAll { $0 == subtaskId }
+        if prog.selectedSubtaskByPlan[planId] == subtaskId {
+            prog.selectedSubtaskByPlan.removeValue(forKey: planId)
+        }
+        saveProgress(prog)
+        return plan
+    }
+
+    private func planError(_ message: String) -> NSError {
+        NSError(domain: "PlanBar", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
     public func importPlanFile(from url: URL) throws -> StudyPlan {

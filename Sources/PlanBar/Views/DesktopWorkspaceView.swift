@@ -1,399 +1,470 @@
 import AppKit
 import PlanBarCore
 import SwiftUI
+import UniformTypeIdentifiers
 
-enum SidebarSelection: Hashable {
-    case overview
-    case milestone(String)
-}
-
-enum MilestoneFilter: String, CaseIterable, Identifiable {
-    case all = "全部"
-    case todo = "未完成"
-    case done = "已完成"
+enum WorkspaceTab: String, CaseIterable, Identifiable {
+    case now = "此刻"
+    case roadmap = "路线图"
+    case overview = "回顾"
 
     var id: String { rawValue }
 }
 
-/// Pure "Mac-assed" NavigationSplitView workspace (Apple Notes / Things 3 / Reminders HIG).
+/// Seamless one-piece macOS desktop shell:
+/// - Full-bleed video canvas ONLY on `此刻` (edge-to-edge behind traffic lights, ZERO grey titlebar!)
+/// - Clean solid native macOS surface on `路线图` and `回顾` for peak reading legibility
+/// - Floating hollowed Liquid Glass top controls (no heavy notch bar) mathematically pixel-locked across all 3 tabs
 struct DesktopWorkspaceView: View {
     @Bindable var engine: FocusEngine
 
-    @State private var selection: SidebarSelection? = nil
-    @State private var filter: MilestoneFilter = .all
-    @State private var searchText: String = ""
+    @State private var activeTab: WorkspaceTab = .now
+    @State private var showInspector = false
+    @State private var confirmDeletePlan = false
+    @State private var hoveringTopBar = false
+    @State private var isDropTargeted = false
+    @Namespace private var tabGlassNS
 
-    private var selectedMilestone: MilestoneItem? {
-        if case .milestone(let id) = selection {
-            return engine.activePlan.milestones.first { $0.id == id }
-        }
-        return nil
+    /// True whenever an ambient cinema scene is active across the window (Now open; Roadmap/Overview softly frosted).
+    private var isImmersive: Bool {
+        engine.ambientScene.isImmersiveDark
+    }
+
+    private var isDeepFocusOnNow: Bool {
+        activeTab == .now && engine.phase == .focusing
+    }
+
+    private var topBarOpacity: Double {
+        if !isDeepFocusOnNow { return 1.0 }
+        return hoveringTopBar ? 0.98 : 0.28
     }
 
     var body: some View {
-        NavigationSplitView {
-            sidebarContent
-                .navigationSplitViewColumnWidth(min: 250, ideal: 280, max: 350)
-        } detail: {
-            detailContent
-        }
-        .navigationTitle(engine.activePlan.title)
-        .navigationSubtitle(
-            engine.hasPlans
-                ? "\(engine.completedCount) / \(engine.totalCount) 已完成 · 今日 \(DateUtil.formatDuration(engine.todayMinutes))"
-                : "未导入计划 · 今日 \(DateUtil.formatDuration(engine.todayMinutes))"
-        )
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                Menu {
-                    Section("学习计划") {
-                        if engine.plans.isEmpty {
-                            Text("暂无学习计划")
-                        } else {
-                            ForEach(engine.plans) { plan in
-                                Button {
-                                    engine.switchPlan(to: plan.id)
-                                    syncSelectionToCurrentMilestone()
-                                } label: {
-                                    if plan.id == engine.activePlan.id {
-                                        Label(plan.title, systemImage: "checkmark")
-                                    } else {
-                                        Text(plan.title)
-                                    }
+        ZStack {
+            // 1. ONE Persistent Full-Bleed Atmospheric Backdrop across ALL 3 tabs:
+            //    - `此刻`: crisp open nature footage
+            //    - `路线图` / `回顾`: same live footage smoothly veiled with gentle optical blur (never jarring or oppressive!)
+            AmbientBackdropView(
+                scene: engine.ambientScene,
+                customVideoURL: engine.customVideoURL,
+                isFocusing: engine.phase == .focusing,
+                isBreaking: engine.phase == .breaking,
+                frostedVeil: activeTab != .now
+            )
+
+            // 2. Unified Vertical Shell: Floating Pixel-Locked Top Controls + Tab Canvas
+            VStack(spacing: 0) {
+                floatingTopChrome
+                    .opacity(topBarOpacity)
+                    .animation(.easeInOut(duration: 0.45), value: topBarOpacity)
+                    .onHover { hoveringTopBar = $0 }
+
+                ZStack {
+                    switch activeTab {
+                    case .now:
+                        NowFocusStageView(
+                            engine: engine,
+                            showInspector: $showInspector,
+                            onOpenRoadmap: {
+                                withAnimation(.snappy(duration: 0.22)) {
+                                    showInspector = false
+                                    activeTab = .roadmap
                                 }
                             }
+                        )
+                        .transition(.opacity)
+                    case .roadmap:
+                        RoadmapView(engine: engine) {
+                            withAnimation(.snappy(duration: 0.22)) {
+                                activeTab = .now
+                            }
+                        }
+                        .transition(.opacity)
+                    case .overview:
+                        DesktopOverviewView(engine: engine) { milestone in
+                            engine.selectMilestone(milestone)
+                            withAnimation(.snappy(duration: 0.22)) {
+                                activeTab = .now
+                            }
+                        }
+                        .transition(.opacity)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .animation(.easeInOut(duration: 0.18), value: activeTab)
+            }
+
+            // 3. Non-shifting Floating Right Drawer for Current Task Notes & Links (⌘I)
+            if showInspector && activeTab == .now {
+                HStack(spacing: 0) {
+                    Color.black.opacity(0.001)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.snappy(duration: 0.22)) {
+                                showInspector = false
+                            }
+                        }
+
+                    NowContextInspectorView(engine: engine) {
+                        withAnimation(.snappy(duration: 0.22)) {
+                            showInspector = false
                         }
                     }
-                    Divider()
-                    Button("导入 Study Plan (.json / .md)...") {
-                        engine.importStudyPlan()
-                        syncSelectionToCurrentMilestone()
-                    }
-                    Button("在 Finder 中打开 plans 文件夹") {
-                        NSWorkspace.shared.open(engine.store.plansDir)
-                    }
-                    Button("刷新本地计划") {
-                        engine.reloadPlansFromDisk()
-                    }
-                    Divider()
-                    Button("复制 Agent MCP 配置") {
-                        engine.copyMCPConfigToPasteboard()
-                    }
-                } label: {
-                    Label("计划", systemImage: "square.stack.3d.up")
+                    .frame(width: 340)
+                    .padding(.top, 56)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 14)
                 }
-                .help("切换或导入 Study Plan")
+                .transition(.move(edge: .trailing).combined(with: .opacity))
             }
 
-            ToolbarItem(placement: .automatic) {
-                Picker("筛选", selection: $filter) {
-                    ForEach(MilestoneFilter.allCases) { f in
-                        Text(f.rawValue).tag(f)
+            // 4. Drag-and-Drop Custom Background Video Overlay
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 16)
+                    .strokeBorder(engine.ambientScene.ringAccent, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
+                    .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 16))
+                    .overlay {
+                        VStack(spacing: 8) {
+                            Image(systemName: "film.stack")
+                                .font(.system(size: 32, weight: .light))
+                                .foregroundStyle(.white)
+                            Text("松手设为循环背景视频 (.mp4 / .mov)")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.white)
+                        }
                     }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 168)
+                    .padding(24)
+                    .transition(.opacity)
             }
-
-            ToolbarItem(placement: .primaryAction) {
-                toolbarFocusControl
+        }
+        .ignoresSafeArea(.container, edges: .top)
+        .preferredColorScheme(isImmersive ? .dark : nil)
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDroppedVideo(providers: providers)
+        }
+        .background {
+            Group {
+                Button("") {
+                    withAnimation(.snappy(duration: 0.22)) { activeTab = .now }
+                }.keyboardShortcut("1", modifiers: .command)
+                Button("") {
+                    withAnimation(.snappy(duration: 0.22)) {
+                        showInspector = false
+                        activeTab = .roadmap
+                    }
+                }.keyboardShortcut("2", modifiers: .command)
+                Button("") {
+                    withAnimation(.snappy(duration: 0.22)) {
+                        showInspector = false
+                        activeTab = .overview
+                    }
+                }.keyboardShortcut("3", modifiers: .command)
+                Button("") {
+                    if activeTab == .now && engine.currentMilestone != nil {
+                        withAnimation(.snappy(duration: 0.22)) {
+                            showInspector.toggle()
+                        }
+                    }
+                }.keyboardShortcut("i", modifiers: .command)
             }
+            .opacity(0)
+            .frame(width: 0, height: 0)
         }
         .overlay(alignment: .bottom) {
             if let toast = engine.toastMessage {
                 Text(toast)
-                    .font(.caption)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(.regularMaterial, in: Capsule())
-                    .overlay(Capsule().stroke(Color(nsColor: .separatorColor), lineWidth: 0.5))
-                    .padding(.bottom, 16)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(isImmersive ? .white : .primary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .modifier(HollowLiquidGlassModifier(shape: Capsule(), onVideo: isImmersive))
+                    .padding(.bottom, 18)
                     .transition(.opacity)
             }
         }
         .animation(.easeInOut(duration: 0.18), value: engine.toastMessage)
-        .onAppear {
-            if selection == nil {
-                syncSelectionToCurrentMilestone()
+        .alert(
+            "删除计划「\(engine.activePlan.title)」？",
+            isPresented: $confirmDeletePlan
+        ) {
+            Button("删除计划", role: .destructive) {
+                engine.deletePlan(engine.activePlan)
             }
-        }
-        .onChange(of: engine.activePlan.id) { _, _ in
-            syncSelectionToCurrentMilestone()
-        }
-        .onChange(of: engine.currentMilestone?.id) { _, newId in
-            if case .milestone = selection, let newId {
-                selection = .milestone(newId)
-            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("该计划文件和对应的本地进度记录将被永久删除，无法恢复。")
         }
     }
 
-    // MARK: - Pure Native macOS Sidebar
+    // MARK: - Seamless Floating Liquid Glass Top Chrome (Zero grey bar, zero heavy notch, pixel-locked center!)
 
-    private var sidebarContent: some View {
-        List(selection: $selection) {
-            Section {
-                Label("时间总览与活动", systemImage: "chart.bar")
-                    .badge(engine.todayMinutes > 0 ? DateUtil.formatDuration(engine.todayMinutes) : nil)
-                    .tag(SidebarSelection.overview)
-            }
+    private var floatingTopChrome: some View {
+        ZStack {
+            // Invisible window-drag surface across empty top area
+            WindowDragArea()
 
-            if engine.hasPlans {
-                ForEach(filteredPhaseGroups) { group in
-                    Section(group.name) {
-                        ForEach(group.items) { item in
-                            sidebarMilestoneRow(item)
-                                .tag(SidebarSelection.milestone(item.id))
+            // LEFT: Floating Plan button (beside macOS traffic lights) & RIGHT: Floating utility icons
+            HStack(spacing: 0) {
+                planMenu
+                    .padding(.leading, 82)
+
+                Spacer(minLength: 16)
+
+                HStack(spacing: 6) {
+                    if activeTab != .now && (engine.phase == .focusing || engine.phase == .paused || engine.phase == .breaking) {
+                        Button {
+                            withAnimation(.snappy(duration: 0.22)) {
+                                activeTab = .now
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: engine.phase == .breaking ? "cup.and.saucer" : "timer")
+                                    .font(.system(size: 11))
+                                Text(DateUtil.formatClock(engine.secondsLeft))
+                                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                            }
+                            .foregroundStyle(isImmersive ? .white : .primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .modifier(HollowLiquidGlassModifier(shape: Capsule(), onVideo: isImmersive))
+                        }
+                        .buttonStyle(.plain)
+                        .help("返回此刻专注舞台 (⌘1)")
+                    }
+
+                    topIconButton(
+                        icon: engine.ambientSoundEnabled ? "waveform.circle.fill" : "waveform",
+                        active: engine.ambientSoundEnabled,
+                        help: engine.ambientSoundEnabled
+                            ? "氛围白噪（\(engine.ambientScene.soundLabel)）：已开启"
+                            : "开启氛围白噪（\(engine.ambientScene.soundLabel)）"
+                    ) {
+                        engine.toggleAmbientSound()
+                    }
+
+                    topIconButton(
+                        icon: engine.gentleChimeEnabled ? "bell" : "bell.slash",
+                        active: false,
+                        help: engine.gentleChimeEnabled ? "专注结束轻钵音：已开启（点击静音）" : "专注结束轻钵音：已静音（点击开启）"
+                    ) {
+                        engine.toggleGentleChime()
+                    }
+
+                    topIconButton(
+                        icon: "sidebar.right",
+                        active: showInspector && activeTab == .now,
+                        disabled: activeTab != .now || engine.currentMilestone == nil,
+                        help: "显示或收起当前任务的资料与笔记 (⌘I)"
+                    ) {
+                        withAnimation(.snappy(duration: 0.22)) {
+                            showInspector.toggle()
                         }
                     }
                 }
-            } else {
-                Section("学习计划") {
+                .padding(.trailing, 18)
+            }
+
+            // CENTER: Open floating tabs with a hollowed Liquid Glass pill gliding smoothly under the active tab!
+            // Zero heavy notch bar; mathematically locked to exact window center across all 3 pages!
+            HStack(spacing: 4) {
+                ForEach(WorkspaceTab.allCases) { tab in
+                    let isSelected = activeTab == tab
                     Button {
-                        engine.importStudyPlan()
-                        syncSelectionToCurrentMilestone()
+                        withAnimation(.snappy(duration: 0.24)) {
+                            if tab != .now { showInspector = false }
+                            activeTab = tab
+                        }
                     } label: {
-                        Label("导入计划 (.md / .json)...", systemImage: "square.and.arrow.down")
+                        Text(tab.rawValue)
+                            .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                            .foregroundStyle(
+                                isSelected
+                                    ? (isImmersive ? Color.white : Color.primary)
+                                    : (isImmersive ? Color.white.opacity(0.70) : Color.primary.opacity(0.58))
+                            )
+                            .shadow(color: isImmersive ? Color.black.opacity(0.28) : .clear, radius: 4, y: 1)
+                            .frame(width: 68, height: 30)
+                            .background {
+                                if isSelected {
+                                    Color.clear
+                                        .modifier(HollowLiquidGlassModifier(shape: Capsule(), onVideo: isImmersive))
+                                        .matchedGeometryEffect(id: "activeTabGlass", in: tabGlassNS)
+                                }
+                            }
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
             }
         }
-        .listStyle(.sidebar)
-        .searchable(text: $searchText, placement: .sidebar, prompt: "搜索")
+        .frame(height: 54)
     }
 
-    private func sidebarMilestoneRow(_ item: MilestoneItem) -> some View {
-        let isDone = engine.completedSet.contains(item.id)
-        let sub = engine.subtaskStats(for: item)
-        let isFocusingThis = (engine.phase == .focusing || engine.phase == .paused)
-            && engine.currentMilestone?.id == item.id
+    private func topIconButton(
+        icon: String,
+        active: Bool = false,
+        disabled: Bool = false,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 13))
+                .foregroundStyle(
+                    disabled
+                        ? (isImmersive ? Color.white.opacity(0.24) : Color.primary.opacity(0.22))
+                        : (active
+                            ? (isImmersive ? engine.ambientScene.ringAccent : Color.accentColor)
+                            : (isImmersive ? Color.white.opacity(0.86) : Color.primary.opacity(0.74)))
+                )
+                .frame(width: 30, height: 30)
+                .modifier(HollowLiquidGlassModifier(shape: Circle(), onVideo: isImmersive, subtle: !active))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .help(help)
+    }
 
-        return HStack(spacing: 8) {
-            statusIcon(isDone: isDone, subDone: sub.done, subTotal: sub.total)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.title)
-                    .font(.system(size: 13.5))
-                    .strikethrough(isDone)
-                    .foregroundStyle(isDone ? Color.primary.opacity(0.55) : Color.primary)
-                    .lineLimit(1)
-
-                if item.tag != nil || sub.total > 0 || isFocusingThis {
-                    HStack(spacing: 5) {
-                        if let tag = item.tag {
-                            Text(tag)
-                        }
-                        if sub.total > 0 {
-                            Text("\(sub.done)/\(sub.total)")
-                                .monospacedDigit()
-                        }
-                        if isFocusingThis {
-                            Text("· 专注中")
-                                .foregroundStyle(Color(nsColor: .linkColor))
+    private var planMenu: some View {
+        Menu {
+            Section("学习计划") {
+                if engine.plans.isEmpty {
+                    Text("暂无学习计划")
+                } else {
+                    ForEach(engine.plans) { plan in
+                        Button {
+                            engine.switchPlan(to: plan.id)
+                        } label: {
+                            if plan.id == engine.activePlan.id {
+                                Label(plan.title, systemImage: "checkmark")
+                            } else {
+                                Text(plan.title)
+                            }
                         }
                     }
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.primary.opacity(0.65))
                 }
             }
-        }
-        .padding(.vertical, 2)
-    }
-
-    @ViewBuilder
-    private func statusIcon(isDone: Bool, subDone: Int, subTotal: Int) -> some View {
-        if isDone {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 14))
-                .foregroundStyle(.green)
-        } else if subTotal > 0 && subDone > 0 {
-            ZStack {
-                Circle()
-                    .stroke(Color.primary.opacity(0.28), lineWidth: 1.6)
-                Circle()
-                    .trim(from: 0, to: Double(subDone) / Double(subTotal))
-                    .stroke(Color(nsColor: .linkColor), style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
+            Divider()
+            Button("导入 Study Plan (.json / .md)...") {
+                engine.importStudyPlan()
             }
-            .frame(width: 14, height: 14)
-        } else {
-            Image(systemName: "circle")
-                .font(.system(size: 14))
-                .foregroundStyle(.primary.opacity(0.50))
-        }
-    }
-
-    // MARK: - Detail View
-
-    @ViewBuilder
-    private var detailContent: some View {
-        switch selection {
-        case .overview:
-            DesktopOverviewView(engine: engine) { milestone in
-                engine.selectMilestone(milestone)
-                selection = .milestone(milestone.id)
-            }
-        case .milestone:
-            if let milestone = selectedMilestone {
-                MilestoneDetailView(engine: engine, milestone: milestone)
-            } else {
-                emptyOnboardingView
-            }
-        case nil:
-            if engine.hasPlans {
-                DesktopOverviewView(engine: engine) { milestone in
-                    engine.selectMilestone(milestone)
-                    selection = .milestone(milestone.id)
-                }
-            } else {
-                emptyOnboardingView
-            }
-        }
-    }
-
-    private var emptyOnboardingView: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "square.stack.3d.up")
-                .font(.system(size: 36, weight: .light))
-                .foregroundStyle(.primary.opacity(0.55))
-
-            VStack(spacing: 6) {
-                Text("还没有学习计划")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(.primary)
-
-                Text("导入本地 Markdown / JSON 计划，或把 MCP 配置交给你的 AI Agent 自动生成。\n你也可以直接点击右上角或菜单栏图标开始专注计时。")
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(.primary.opacity(0.70))
-                    .multilineTextAlignment(.center)
-                    .lineSpacing(3)
-                    .frame(maxWidth: 420)
-            }
-
-            HStack(spacing: 10) {
-                Button {
-                    engine.importStudyPlan()
-                    syncSelectionToCurrentMilestone()
-                } label: {
-                    Label("导入计划 (.md / .json)", systemImage: "square.and.arrow.down")
-                }
-                .controlSize(.large)
-                .buttonStyle(.borderedProminent)
-
-                Button {
-                    engine.copyMCPConfigToPasteboard()
-                } label: {
-                    Label("复制 Agent MCP 配置", systemImage: "doc.on.doc")
-                }
-                .controlSize(.large)
-                .buttonStyle(.bordered)
-            }
-            .padding(.top, 4)
-
             Button("在 Finder 中打开 plans 文件夹") {
                 NSWorkspace.shared.open(engine.store.plansDir)
             }
-            .buttonStyle(.link)
-            .font(.system(size: 12.5))
-            .foregroundStyle(Color(nsColor: .linkColor))
+            Button("刷新本地计划") {
+                engine.reloadPlansFromDisk()
+            }
+            Divider()
+            Menu("背景场景（\(engine.ambientScene.label)）") {
+                ForEach(AmbientScene.allCases) { scene in
+                    Button {
+                        engine.setAmbientScene(scene)
+                    } label: {
+                        if engine.ambientScene == scene {
+                            Label(scene.label, systemImage: "checkmark")
+                        } else {
+                            Label(scene.label, systemImage: scene.icon)
+                        }
+                    }
+                }
+                Divider()
+                Button("选择循环背景视频 (.mp4 / .mov)...") {
+                    engine.pickCustomBackgroundVideo()
+                    activeTab = .now
+                }
+            }
+            Divider()
+            Button("复制 Agent MCP 配置") {
+                engine.copyMCPConfigToPasteboard()
+            }
+            if engine.hasPlans {
+                Divider()
+                Button("删除当前计划...", role: .destructive) {
+                    confirmDeletePlan = true
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Text(engine.activePlan.title)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(isImmersive ? Color.white.opacity(0.95) : Color.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(isImmersive ? Color.white.opacity(0.72) : Color.secondary)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 30)
+            .frame(maxWidth: 230, alignment: .leading)
+            .modifier(HollowLiquidGlassModifier(shape: Capsule(), onVideo: isImmersive))
+            .contentShape(Capsule())
         }
-        .padding(32)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help("切换、导入或管理 Study Plan")
     }
 
-    // MARK: - Native Unified Toolbar Focus Control (macOS 26 renders native Liquid Glass automatically!)
+    private func handleDroppedVideo(providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+            return false
+        }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            guard let data = item as? Data,
+                  let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
+            let ext = url.pathExtension.lowercased()
+            guard ["mp4", "mov", "m4v"].contains(ext) else { return }
+            Task { @MainActor in
+                engine.setCustomVideoURL(url)
+            }
+        }
+        return true
+    }
+}
+
+/// Real hollowed Liquid Glass on macOS 26+ (refractive clear glass, no dark notch box!) with clean macOS 14-15 fallback.
+private struct HollowLiquidGlassModifier<S: Shape>: ViewModifier {
+    let shape: S
+    let onVideo: Bool
+    var subtle: Bool = false
 
     @ViewBuilder
-    private var toolbarFocusControl: some View {
-        switch engine.phase {
-        case .focusing:
-            Button {
-                engine.pauseFocus()
-            } label: {
-                Label(DateUtil.formatClock(engine.secondsLeft), systemImage: "pause.fill")
-                    .monospacedDigit()
-            }
-            .keyboardShortcut(.return, modifiers: .command)
-            .help("暂停专注 (⌘↩)")
-
-        case .paused:
-            ControlGroup {
-                Button {
-                    engine.startFocus()
-                } label: {
-                    Label(DateUtil.formatClock(engine.secondsLeft), systemImage: "play.fill")
-                        .monospacedDigit()
-                }
-                .keyboardShortcut(.return, modifiers: .command)
-
-                Button {
-                    engine.stopToIdle()
-                } label: {
-                    Image(systemName: "stop.fill")
-                }
-                .help("结束本轮")
-            }
-
-        case .breaking:
-            Button {
-                engine.continueNextFocus()
-            } label: {
-                Label("休息 \(DateUtil.formatClock(engine.secondsLeft))", systemImage: "cup.and.saucer")
-                    .monospacedDigit()
-            }
-            .help("点击跳过休息并开始下一轮")
-
-        case .sessionComplete:
-            ControlGroup {
-                Button("休息 5 分钟") {
-                    engine.startBreak()
-                }
-                Button("继续") {
-                    engine.continueNextFocus()
-                }
-            }
-
-        case .idle:
-            Button {
-                if let m = selectedMilestone {
-                    engine.startFocus(on: m)
-                } else {
-                    engine.startFocus()
-                }
-            } label: {
-                Label("专注 \(DateUtil.formatClock(engine.focusSeconds))", systemImage: "play.fill")
-                    .monospacedDigit()
-            }
-            .keyboardShortcut(.return, modifiers: .command)
-            .help("开始专注 (⌘↩)")
-        }
-    }
-
-    private var filteredPhaseGroups: [PhaseGroup] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return engine.phaseGroups.compactMap { group in
-            let items = group.items.filter { item in
-                let isDone = engine.completedSet.contains(item.id)
-                switch filter {
-                case .all: break
-                case .todo: if isDone { return false }
-                case .done: if !isDone { return false }
-                }
-                if q.isEmpty { return true }
-                return item.title.lowercased().contains(q)
-                    || (item.tag?.lowercased().contains(q) ?? false)
-                    || (item.phase?.lowercased().contains(q) ?? false)
-            }
-            return items.isEmpty ? nil : PhaseGroup(name: group.name, items: items)
-        }
-    }
-
-    private func syncSelectionToCurrentMilestone() {
-        if let cur = engine.currentMilestone {
-            selection = .milestone(cur.id)
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content
+                .glassEffect(.regular.interactive(), in: shape)
         } else {
-            selection = nil
+            content
+                .background(
+                    shape
+                        .fill(
+                            onVideo
+                                ? (subtle ? Color.white.opacity(0.08) : Color.white.opacity(0.14))
+                                : (subtle ? Color.primary.opacity(0.05) : Color.primary.opacity(0.09))
+                        )
+                        .overlay(
+                            shape.stroke(
+                                onVideo ? Color.white.opacity(0.24) : Color(nsColor: .separatorColor),
+                                lineWidth: 0.75
+                            )
+                        )
+                )
+        }
+    }
+}
+
+/// Native macOS window dragging area strictly confined to the empty top bar space.
+private struct WindowDragArea: NSViewRepresentable {
+    func makeNSView(context: Context) -> DragNSView {
+        DragNSView()
+    }
+    func updateNSView(_ nsView: DragNSView, context: Context) {}
+
+    final class DragNSView: NSView {
+        override var mouseDownCanMoveWindow: Bool { true }
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
         }
     }
 }
